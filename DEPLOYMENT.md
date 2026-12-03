@@ -441,6 +441,18 @@ Migration 0015 adds `webhook_attempts.retry_after_s` (nullable, 1 to 86,400). No
 2. A webhook job created without `max_attempts` shows `max_attempts: 8`.
 3. A failed attempt's next try is minutes or hours away, not seconds: the job's `next_attempt_at`.
 
+**Result (4 December 2026, main at 90f6cec).** A webhook job made with the CLI, `goflow job create --webhook 'https://goflow-receiver.onrender.com/hook?fail=1' ...`, with no `max_attempts`, after `/healthz` had woken the receiver. `?fail=1` makes the receiver answer `503` once per job. Times are as the CLI showed them, in West Africa Time (UTC+1).
+
+| What | Result |
+|---|---|
+| The job | `dac554897e3e052a346e4c4ebf9f07ed`, final status `completed`, tries `2/8`: the webhook default of 8 is live |
+| Attempt 1 | 00:25:36 (23:25:36 UTC, 3 December), 117 ms, HTTP `503`, `retry` |
+| Attempt 2 | 00:25:42, 16 ms, HTTP `200`, `delivered` |
+| Wait between them | 6 s: the schedule's 5 s minimum plus jitter (0 to 20%, so 5 to 6 s). Before Task 91 it would have been 1 to 2 s |
+| Migration 15 | The `migrations applied versions=[15]` log line wasn't found in the searches made, so it isn't quoted here. The attempts list answered normally, and its query reads `retry_after_s`, which exists only after migration 15: strong evidence the migration is applied, not a log confirmation |
+
+**Verified live:** the default of 8 attempts, the first step of the schedule (at least 5 s, with jitter), a retried delivery that then succeeds. **Verified only by automated tests:** `Retry-After` (the receiver never sends it), the later steps of the schedule (5 min to 10 h), the 24-hour cap, and the dashboard's `Retry-After` line ([ARCHITECTURE.md](ARCHITECTURE.md#testing), Webhook retries).
+
 ## The first live webhook (Task 67)
 
 The merge adds a second service, `goflow-receiver`, from the same image. Expect its **first deploy to fail** with `RECEIVER_SECRET is required`: a Blueprint update ignores `sync: false` variables, so the secret has to be added by hand. Paste each block on its own.
