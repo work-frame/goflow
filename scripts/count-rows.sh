@@ -30,8 +30,10 @@ SELECT 'users', count(*) FROM users
 UNION ALL SELECT 'sessions', count(*) FROM sessions
 UNION ALL SELECT 'jobs', count(*) FROM jobs
 UNION ALL SELECT 'jobs completed', count(*) FROM jobs WHERE status = 'completed'
+UNION ALL SELECT 'job_outbox', count(*) FROM job_outbox
 UNION ALL SELECT 'webhook_secrets', count(*) FROM webhook_secrets
 UNION ALL SELECT 'webhook_attempts', count(*) FROM webhook_attempts
+UNION ALL SELECT 'api_keys', count(*) FROM api_keys
 UNION ALL SELECT 'schema_migrations', count(*) FROM schema_migrations;
 SELECT 'newest job created', coalesce(to_char(max(created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), '-') FROM jobs;
 COMMIT;"
