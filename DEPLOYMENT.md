@@ -114,6 +114,7 @@ Almost all of the 0.6–0.8 s is distance: each CLI command opens a new TLS conn
 | Free services can't set a shutdown delay | Render rejects `maxShutdownDelaySeconds` on the free plan, so the time between `SIGTERM` and `SIGKILL` is Render's to choose. The pool drains for 20 s; a job cut off sooner records nothing | The next start resets it and runs it again. Set the delay on a paid instance |
 | Workers inside the API | Jobs run on the API's tenth of a CPU, in one instance (the free plan has no background workers) | Leases (Task 48) make more instances or a paid background worker safe to add |
 | The live-delivery canary publishes every 2 seconds | About 43,000 Redis commands a day; outbound only, so it doesn't keep the instance awake | Render's Key Value docs mention no command quota. Lengthen the interval on a per-command plan |
+| Webhook retries wait hours, but the workers sleep with the API (Task 91) | A retry due in 2 hours runs only once something wakes the API: a visitor, the CLI, or at worst the uptime check every 6 hours. It is then sent by the hourly sweep of overdue retries. Not lost, but late: up to about 6 hours on top of the schedule | A paid instance, or a background worker that stays up |
 | Metrics aren't collected on Render, only read by hand | No history or alerts; counters restart with the instance | Prometheus and Grafana run locally (compose profile `monitoring`). A hosted collector when the instance is paid and always on anyway |
 
 ## Queue and workers (Task 27)
@@ -430,6 +431,16 @@ If step 2 is skipped or the old key is wrong, the deploy fails with `webhook sec
 - **The previous secret retires** at `rotated_at` + 24 hours. Nothing deletes it; deliveries simply stop using it, and the next rotation overwrites it.
 - **Two rotations within 24 hours:** the second one's "previous" is the first one's new secret; the oldest stops signing at once.
 
+## Webhook retry schedule (Task 91)
+
+Migration 0015 adds `webhook_attempts.retry_after_s` (nullable, 1 to 86,400). Nothing is rewritten, and the code before it keeps working.
+
+**Checks after the deploy:**
+
+1. `goflow-api` → **Logs**: `migrations applied versions=[15]`.
+2. A webhook job created without `max_attempts` shows `max_attempts: 8`.
+3. A failed attempt's next try is minutes or hours away, not seconds: the job's `next_attempt_at`.
+
 ## The first live webhook (Task 67)
 
 The merge adds a second service, `goflow-receiver`, from the same image. Expect its **first deploy to fail** with `RECEIVER_SECRET is required`: a Blueprint update ignores `sync: false` variables, so the secret has to be added by hand. Paste each block on its own.
@@ -564,6 +575,7 @@ GOFLOW_AGE_RECIPIENT=age1... ./scripts/backup.sh                     # the publi
 | Restore drill with the real key | 21 Nov 2026, ~20:45 | Decrypted with the key pasted from the password manager. 0 `pg_attver` lines this time (18 on 14 November: Neon's dumps no longer carry them; the filter stays for older backups). Foreign keys 5/5, indexes 18/18, CHECKs 31/31. Rows: users 1, sessions 0, jobs 20, outbox 0, secrets 1, attempts 2, migrations 13, newest job 2026-11-17 20:40:56, the dashboard's newest |
 | Scheduled backups, 22 Nov to 3 Dec | 10:19 on 22 Nov to 01:05 on 3 Dec | 11 backups in B2, each locked; the workflow uploads only after its own restore check passes. The schedule says 02:41 UTC; the dumps were made at 10:19 to 12:56 on 22–30 November, 19:57 on 1 December and 01:05 on 3 December (the times in the file names). Hours between one backup and the next: 25.0, 25.7, 22.8, 23.8, 23.9, 23.5, 24.1, 25.4, **31.6**, **29.1**. No backup is dated 2 December. GitHub starts scheduled runs late when it is busy and promises no time |
 | Monthly drill, real key | 3 Dec 2026, ~22:30 | `goflow-20261203T010545Z.dump.age`, 25,174 bytes, downloaded from the B2 console; decrypted with the key pasted from the password manager. 0 `pg_attver` lines. Foreign keys 7/7, indexes 22/22, CHECKs 37/37 (migration 14 added `api_keys`). Rows: users 2, sessions 0, jobs 22, outbox 0, secrets 1, attempts 8, migrations 14, newest job 2026-11-27 14:57:01; the same 22 jobs as the dashboard, and the newest is the contact form's job from Task 89. Restored in 1 s. `api_keys` wasn't in the counted tables: the drill checked its structure but not its rows. Fixed in Task 90 (all three scripts count every table the migrations create; case 77). The drill database was dropped and the download deleted; the original stays locked in B2 |
+| Heartbeat during the 31.6-hour gap | around 1 Dec 2026 (the email's time wasn't noted) | The heartbeat's "down" email arrived during the gap between the backups of 30 November and 1 December (a day without a success, plus the hour's grace). The alert works in practice, not only in the test of 21 November |
 
 **RPO now:** up to 6 hours from Neon's history. Past that, plan for losing **up to about 48 hours**: everything since the newest backup. That is an operational estimate from what was observed, not a guaranteed maximum: in the first 11 scheduled runs the longest gap between two backups was 31.6 hours, a missed day doubles the nightly gap, and GitHub promises no start time for scheduled runs. The heartbeat (a 1-day period with 1 hour of grace) emails once 25 hours pass without a successful run, so a longer gap is noticed even though it isn't prevented. 35 days of backups exist at any time. **RTO:** 20 min 20 s in the [timed drill](#timed-recovery-drill-task-81) (21 November 2026, to a new Neon project and a local GoFlow); a real recovery adds the Render switch, so about 25 to 30 minutes.
 

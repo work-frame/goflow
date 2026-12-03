@@ -1132,6 +1132,22 @@ Each case was reproduced on a real machine (Arch Linux, Go 1.27, PostgreSQL 17) 
   (Sandbox run.) With `count-rows.sh` as it was before Task 90, the same test also fails with `scripts/count-rows.sh doesn't count the rows of job_outbox`: production's counts never included the outbox, so a drill couldn't compare it either.
 - **Why:** this is how the gap really happened. Migration 14 added `api_keys` in Task 86, and nothing tied the drill's list of tables to the migrations, so the December drill restored the table, checked its foreign key and indexes, and printed no count for it. Nobody would have noticed a backup with every key missing. The structure check compares the dump with the restored database; only the row counts compare the restore with production, so a table missing from them is a table no drill checks. A new migration now fails this test until the scripts count its table.
 
+## 78. A receiver's Retry-After makes GoFlow retry sooner
+
+- **Safeguard:** `worker.RetryDelay` (Task 91) waits the longer of the job's schedule and the wait a receiver asked for with `Retry-After` on a 429 or 503: `max(scheduled, min(asked, 24h))`. A receiver can make GoFlow wait longer, never shorter.
+- **Removed:** the break-it uses the receiver's wait as it is: `min(asked, 24h)`.
+- **Caught by:** `TestRetryDelayIsNeverShorterThanTheSchedule` and `TestEachTypeHasItsSchedule`.
+- **Observed:**
+  ```text
+  --- FAIL: TestRetryDelayIsNeverShorterThanTheSchedule (0.00s)
+      retrydelay_test.go:34: asked for less: RetryDelay = 1s, want 30m0s
+      retrydelay_test.go:34: schedule longer than the cap: RetryDelay = 24h0m0s, want 30h0m0s
+  --- FAIL: TestEachTypeHasItsSchedule (0.00s)
+      retrydelay_test.go:73: hook-asks-less is due in 1s, want 1h0m0s
+  ```
+  (Sandbox run.)
+- **Why:** "honour Retry-After" sounds like "do what the receiver says", and in the common case it is the same: a receiver asking for 120 s on attempt 1 gets 120 s either way. The difference shows only when a receiver asks for less than the schedule, which is exactly when it is struggling: an overloaded server answering `Retry-After: 1` to everything would be called every second instead of every 30 minutes, by every job aimed at it. The header is the receiver's request for more time, so it can only add.
+
 ## Experiment: the naive dual write loses a job
 
 Not a removed safeguard but the design of Task 22, run live on 2 November 2026 to see the failure Task 23 fixes. `POST /api/v1/jobs` saved the job in PostgreSQL, then pushed its ID to Redis, with nothing tying the two together.

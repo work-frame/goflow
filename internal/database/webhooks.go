@@ -258,9 +258,9 @@ func (s *AttemptStore) Record(ctx context.Context, jobID string, a job.Attempt) 
 		msg = truncateRunes(a.Error, job.MaxAttemptError)
 	}
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO webhook_attempts (job_id, attempt, started_at, duration_ms, status_code, outcome, error)
-		 SELECT $1, $2, $3, $4, $5, $6, $7 WHERE EXISTS (SELECT 1 FROM jobs WHERE id = $1)`,
-		jobID, a.Attempt, a.StartedAt, a.DurationMS, code, a.Outcome, msg)
+		`INSERT INTO webhook_attempts (job_id, attempt, started_at, duration_ms, status_code, outcome, error, retry_after_s)
+		 SELECT $1, $2, $3, $4, $5, $6, $7, NULLIF($8, 0) WHERE EXISTS (SELECT 1 FROM jobs WHERE id = $1)`,
+		jobID, a.Attempt, a.StartedAt, a.DurationMS, code, a.Outcome, msg, a.RetryAfterS)
 	if err != nil {
 		return fmt.Errorf("database: record webhook attempt for job %s: %w", jobID, err)
 	}
@@ -279,7 +279,7 @@ func (s *AttemptStore) List(ctx context.Context, userID, jobID string) ([]job.At
 		return nil, job.ErrNotFound
 	}
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT a.attempt, a.started_at, a.duration_ms, coalesce(a.status_code, 0), a.outcome, coalesce(a.error, '')
+		`SELECT a.attempt, a.started_at, a.duration_ms, coalesce(a.status_code, 0), a.outcome, coalesce(a.error, ''), coalesce(a.retry_after_s, 0)
 		 FROM webhook_attempts a JOIN jobs j ON j.id = a.job_id
 		 WHERE a.job_id = $1 AND j.user_id = $2 ORDER BY a.id`, jobID, userID)
 	if err != nil {
@@ -289,7 +289,7 @@ func (s *AttemptStore) List(ctx context.Context, userID, jobID string) ([]job.At
 	out := []job.Attempt{}
 	for rows.Next() {
 		var a job.Attempt
-		if err := rows.Scan(&a.Attempt, &a.StartedAt, &a.DurationMS, &a.StatusCode, &a.Outcome, &a.Error); err != nil {
+		if err := rows.Scan(&a.Attempt, &a.StartedAt, &a.DurationMS, &a.StatusCode, &a.Outcome, &a.Error, &a.RetryAfterS); err != nil {
 			return nil, err
 		}
 		a.StartedAt = a.StartedAt.UTC()

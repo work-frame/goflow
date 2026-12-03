@@ -53,7 +53,8 @@ type Deliverer struct {
 //
 //	2xx                                   delivered
 //	timeout, refused, reset, DNS failure  retry
-//	408, 429, 5xx                         retry
+//	408, 429, 5xx                         retry; on 429 and 503 a valid
+//	                                      Retry-After can lengthen the wait
 //	1xx, 3xx, other 4xx                   permanent (redirects are never followed)
 //	blocked address or port, bad cert     permanent
 //	no signing secret                     permanent
@@ -117,7 +118,8 @@ func (d *Deliverer) Handle(ctx context.Context, run worker.Run) error {
 	case code >= 200 && code < 300:
 		return d.finish(ctx, run, host, start, code, job.OutcomeDelivered, nil)
 	case code == http.StatusRequestTimeout || code == http.StatusTooManyRequests || code >= 500:
-		return d.finish(ctx, run, host, start, code, job.OutcomeRetry, fmt.Errorf("webhook: receiver answered %d", code))
+		wait := retryAfter(code, resp.Header, now())
+		return d.finishWait(ctx, run, host, start, code, job.OutcomeRetry, fmt.Errorf("webhook: receiver answered %d", code), wait)
 	default:
 		return d.finish(ctx, run, host, start, code, job.OutcomePermanent, fmt.Errorf("webhook: receiver answered %d", code))
 	}
@@ -126,9 +128,16 @@ func (d *Deliverer) Handle(ctx context.Context, run worker.Run) error {
 // finish records the attempt, logs it by host only, and returns what the
 // worker pool should do with the job.
 func (d *Deliverer) finish(ctx context.Context, run worker.Run, host string, start time.Time, code int, outcome string, cause error) error {
+	return d.finishWait(ctx, run, host, start, code, outcome, cause, 0)
+}
+
+// finishWait is finish for a retry whose receiver asked for a wait
+// (Retry-After, already capped): the wait is recorded on the attempt and
+// passed to the pool with worker.After. Zero means none was asked.
+func (d *Deliverer) finishWait(ctx context.Context, run worker.Run, host string, start time.Time, code int, outcome string, cause error, wait time.Duration) error {
 	took := time.Since(start)
 	a := job.Attempt{Attempt: run.Attempt, StartedAt: start.UTC(), DurationMS: int(took.Milliseconds()),
-		StatusCode: code, Outcome: outcome}
+		StatusCode: code, Outcome: outcome, RetryAfterS: int(wait / time.Second)}
 	if d.Observe != nil {
 		d.Observe(outcome, took)
 	}
@@ -146,7 +155,7 @@ func (d *Deliverer) finish(ctx context.Context, run worker.Run, host string, sta
 	}
 	if d.Logger != nil {
 		d.Logger.Info("webhook: attempt", "job_id", run.JobID, "attempt", run.Attempt, "host", host,
-			"status", code, "outcome", outcome, "duration_ms", a.DurationMS)
+			"status", code, "outcome", outcome, "duration_ms", a.DurationMS, "retry_after_s", a.RetryAfterS)
 	}
 	switch outcome {
 	case job.OutcomeDelivered:
@@ -157,7 +166,7 @@ func (d *Deliverer) finish(ctx context.Context, run worker.Run, host string, sta
 		if ctx.Err() != nil {
 			return ctx.Err() // shutdown or the job's deadline: the pool decides
 		}
-		return cause
+		return worker.After(cause, wait)
 	}
 }
 

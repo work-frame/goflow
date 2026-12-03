@@ -132,6 +132,10 @@ type Pool struct {
 	// Backoff returns how long a job waits before its next attempt, after
 	// attempt n failed. Nil means the default, Backoff.
 	Backoff func(attempt int) time.Duration
+	// TypeBackoff replaces Backoff for the job types it names: webhook jobs
+	// wait from minutes to hours (webhook.Backoff), while every other type
+	// keeps Backoff. Nil, or a type not in it, means Backoff.
+	TypeBackoff map[job.Type]func(attempt int) time.Duration
 	// JobTimeout limits one attempt. A handler still running then gets its
 	// context cancelled, and the attempt counts as failed ("timed out"), so
 	// it is retried like any other failure. Zero means no limit.
@@ -402,7 +406,7 @@ func (p *Pool) process(ctx context.Context, log *slog.Logger, id string) {
 		p.observe("dead", took)
 
 	default:
-		if !p.retry(saveCtx, log, id, token, claimed.Attempt, err) {
+		if !p.retry(saveCtx, log, id, token, claimed.Type, claimed.Attempt, err) {
 			return
 		}
 		p.observe("retry", took)
@@ -505,12 +509,8 @@ func (p *Pool) runHandler(ctx context.Context, run Run, log *slog.Logger) error 
 // 'retrying' with a due time in PostgreSQL, and the reconciler re-sends it
 // once overdue. The other order could leave a retry scheduled in Redis that
 // PostgreSQL never recorded. It reports whether the retry was recorded.
-func (p *Pool) retry(ctx context.Context, log *slog.Logger, id, token string, attempt int, jobErr error) bool {
-	backoff := p.Backoff
-	if backoff == nil {
-		backoff = Backoff
-	}
-	delay := backoff(attempt)
+func (p *Pool) retry(ctx context.Context, log *slog.Logger, id, token string, typ job.Type, attempt int, jobErr error) bool {
+	delay := RetryDelay(p.backoffFor(typ)(attempt), jobErr)
 	due, err := p.Store.Retry(ctx, id, token, delay, jobErr.Error())
 	if err != nil {
 		p.notRecorded(ctx, log, id, "retry", err)
@@ -521,6 +521,64 @@ func (p *Pool) retry(ctx context.Context, log *slog.Logger, id, token string, at
 	}
 	log.Warn("worker: job failed, will retry", "err", jobErr, "retry_in", delay.Round(time.Millisecond))
 	return true
+}
+
+// backoffFor is the schedule for jobs of type t.
+func (p *Pool) backoffFor(t job.Type) func(int) time.Duration {
+	if b, ok := p.TypeBackoff[t]; ok && b != nil {
+		return b
+	}
+	if p.Backoff != nil {
+		return p.Backoff
+	}
+	return Backoff
+}
+
+// MaxRequestedDelay caps a wait a handler asks for with After: a receiver
+// answering "Retry-After: 1 week" makes a job wait 24 hours, no more.
+const MaxRequestedDelay = 24 * time.Hour
+
+// RetryDelay is the wait before the next attempt: the schedule's delay, or
+// the delay the failure asked for (After), whichever is LONGER, the asked
+// one capped at MaxRequestedDelay. A failure can make a job wait longer
+// than its schedule, never shorter: a struggling receiver answering
+// "Retry-After: 1" must not be retried every second (case 78).
+func RetryDelay(scheduled time.Duration, jobErr error) time.Duration {
+	asked, ok := RequestedDelay(jobErr)
+	if !ok {
+		return scheduled
+	}
+	return max(scheduled, min(asked, MaxRequestedDelay))
+}
+
+// afterError is a retryable failure that asks for at least delay before
+// the next attempt.
+type afterError struct {
+	err   error
+	delay time.Duration
+}
+
+func (e afterError) Error() string { return e.err.Error() }
+func (e afterError) Unwrap() error { return e.err }
+
+// After wraps err with the wait the failure asks for, such as a webhook
+// receiver's Retry-After. The pool waits at least that long, up to
+// MaxRequestedDelay, and never less than the job's own schedule. A
+// delay of zero or less, or a nil err, adds nothing.
+func After(err error, delay time.Duration) error {
+	if err == nil || delay <= 0 {
+		return err
+	}
+	return afterError{err: err, delay: delay}
+}
+
+// RequestedDelay reports the wait err asked for with After, if any.
+func RequestedDelay(err error) (time.Duration, bool) {
+	var a afterError
+	if errors.As(err, &a) {
+		return a.delay, true
+	}
+	return 0, false
 }
 
 func (p *Pool) ack(ctx context.Context, log *slog.Logger, id string) {

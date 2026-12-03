@@ -555,3 +555,18 @@ func TestDrawerSaysWhoCreatedTheJob(t *testing.T) {
 		}
 	}
 }
+
+// An attempt card shows the Retry-After GoFlow accepted, as the receiver
+// asked for it after the 24-hour cap ("120s", "24h"), and only when there
+// was one: not the wait GoFlow used (Task 91).
+func TestAttemptShowsTheAcceptedRetryAfter(t *testing.T) {
+	js := read(t, "static/app.js")
+	for _, want := range []string{
+		`if (a.retry_after_s > 0) rows.push(["Retry-After", retryAfterText(a.retry_after_s)]);`,
+		`return seconds >= 86400 ? "24h" : seconds + "s";`,
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("app.js lacks %q", want)
+		}
+	}
+}

@@ -106,6 +106,17 @@ func TestWebhookIsDeliveredSignedRetriedAndRecorded(t *testing.T) {
 		list.Attempts[1].Outcome != job.OutcomeDelivered || list.Attempts[1].StatusCode != 200 {
 		t.Errorf("attempts: %d %s, want retry 503 then delivered 200", status, body)
 	}
+	// The real webhook schedule is wired in: attempt 2 came at least 5 s
+	// after attempt 1 (other job types would have waited 1 to 2 s), and a
+	// job created without max_attempts has the whole schedule, 8 (Task 91).
+	if len(list.Attempts) == 2 {
+		if gap := list.Attempts[1].StartedAt.Sub(list.Attempts[0].StartedAt); gap < webhook.ScheduledDelay(1) {
+			t.Errorf("attempt 2 came %v after attempt 1, want at least %v", gap, webhook.ScheduledDelay(1))
+		}
+	}
+	if got := maxAttemptsOf(t, client, base, token, created.ID); got != job.DefaultWebhookMaxAttempts {
+		t.Errorf("max_attempts %d, want the webhook default %d", got, job.DefaultWebhookMaxAttempts)
+	}
 
 	// Both attempts reach /metrics: the API's deliverer is wired to them
 	// (FAILURES.md, case 62: Task 66 merged without that line).

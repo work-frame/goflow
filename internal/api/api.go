@@ -265,6 +265,7 @@ func applyCreateRequest(j *job.Job, req createJobRequest) error {
 		}
 		j.Type = job.TypeWebhook
 		j.Webhook = req.Webhook
+		j.MaxAttempts = job.DefaultWebhookMaxAttempts // unless the request says otherwise, below
 	default:
 		return job.Invalidf(`type must be "demo" or "webhook"`)
 	}

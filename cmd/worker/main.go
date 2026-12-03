@@ -24,6 +24,7 @@ import (
 	"github.com/work-frame/goflow/internal/database"
 	"github.com/work-frame/goflow/internal/egress"
 	"github.com/work-frame/goflow/internal/events"
+	"github.com/work-frame/goflow/internal/job"
 	"github.com/work-frame/goflow/internal/queue"
 	"github.com/work-frame/goflow/internal/relay"
 	"github.com/work-frame/goflow/internal/secrets"
@@ -140,6 +141,8 @@ func run(ctx context.Context, logger *slog.Logger, dbURL, redisURL string, worke
 		Logger:       logger,
 		Workers:      workers,
 		DrainTimeout: drainTimeout,
+		// Webhooks retry for hours (Task 91); every other type keeps worker.Backoff.
+		TypeBackoff: map[job.Type]func(int) time.Duration{job.TypeWebhook: webhook.Backoff},
 	}
 	err = p.Run(ctx)
 	logger.Info("worker stopped")

@@ -17,6 +17,7 @@ import (
 	"github.com/work-frame/goflow/internal/database"
 	"github.com/work-frame/goflow/internal/egress"
 	"github.com/work-frame/goflow/internal/events"
+	"github.com/work-frame/goflow/internal/job"
 	"github.com/work-frame/goflow/internal/metrics"
 	"github.com/work-frame/goflow/internal/queue"
 	"github.com/work-frame/goflow/internal/ratelimit"
@@ -221,6 +222,8 @@ func run(ctx context.Context, logger *slog.Logger, cfg config, ready func(addr s
 				Observe:      m.ObserveAttempt,
 				DrainTimeout: workerDrain,
 				TakeTimeout:  cfg.TakeTimeout,
+				// Webhooks retry for hours (Task 91); every other type keeps worker.Backoff.
+				TypeBackoff: map[job.Type]func(int) time.Duration{job.TypeWebhook: webhookBackoff(cfg)},
 			}
 			// The pool stops taking jobs when ctx ends (SIGTERM), at the same
 			// moment the HTTP server starts shutting down, and drains in
@@ -333,4 +336,12 @@ func run(ctx context.Context, logger *slog.Logger, cfg config, ready func(addr s
 
 	logger.Info("server stopped cleanly")
 	return nil
+}
+
+// webhookBackoff is the webhook retry schedule, or the test's one wait.
+func webhookBackoff(cfg config) func(int) time.Duration {
+	if w := cfg.WebhookRetryWait; w > 0 {
+		return func(int) time.Duration { return w }
+	}
+	return webhook.Backoff
 }
