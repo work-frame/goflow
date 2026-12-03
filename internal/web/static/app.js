@@ -582,6 +582,13 @@ function closeDrawer() {
   if ($("drawer").open) $("drawer").close();
 }
 
+// retryAfterText is the wait a receiver asked for, as GoFlow accepted it
+// (after the 24-hour cap): "120s", or "24h" when capped. The wait GoFlow
+// actually used can be longer: its own schedule wins when it is.
+function retryAfterText(seconds) {
+  return seconds >= 86400 ? "24h" : seconds + "s";
+}
+
 function renderAttempts() {
   const box = $("attempts-body");
   const list = drawer.attempts;
@@ -606,8 +613,10 @@ function renderAttempts() {
       el("span", "attempt-outcome", a.outcome),
     );
     const facts = el("dl", "attempt-facts");
-    for (const [k, v] of [["HTTP", a.status_code ? String(a.status_code) : "no response"],
-      ["Took", a.duration_ms + " ms"], ["Started", when(a.started_at)]]) {
+    const rows = [["HTTP", a.status_code ? String(a.status_code) : "no response"],
+      ["Took", a.duration_ms + " ms"], ["Started", when(a.started_at)]];
+    if (a.retry_after_s > 0) rows.push(["Retry-After", retryAfterText(a.retry_after_s)]);
+    for (const [k, v] of rows) {
       const d = el("div");
       d.append(el("dt", "", k), el("dd", "", v));
       facts.append(d);

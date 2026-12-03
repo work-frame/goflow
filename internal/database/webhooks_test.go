@@ -194,3 +194,40 @@ func TestAttemptsAreRecordedAndOwnerOnly(t *testing.T) {
 		t.Errorf("bob listing alice's attempts: %v, want ErrNotFound", err)
 	}
 }
+
+// The Retry-After a receiver asked for is kept with its attempt; an
+// attempt without one keeps NULL, and the column refuses anything outside
+// 1 second to 24 hours (Task 91).
+func TestAttemptsKeepTheAcceptedRetryAfter(t *testing.T) {
+	t.Parallel()
+	f := newJobsFixture(t)
+	ctx := context.Background()
+	j := mustNewWebhookJob(t, f.alice)
+	if err := f.s.Add(ctx, j); err != nil {
+		t.Fatal(err)
+	}
+	a := NewAttemptStore(f.db)
+	start := time.Now().UTC().Truncate(time.Millisecond)
+	for _, at := range []job.Attempt{
+		{Attempt: 1, StartedAt: start, StatusCode: 429, Outcome: job.OutcomeRetry, RetryAfterS: 120},
+		{Attempt: 2, StartedAt: start, StatusCode: 503, Outcome: job.OutcomeRetry, RetryAfterS: 86400},
+		{Attempt: 3, StartedAt: start, StatusCode: 500, Outcome: job.OutcomeRetry},
+	} {
+		if err := a.Record(ctx, j.ID, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := a.List(ctx, f.alice, j.ID)
+	if err != nil || len(got) != 3 || got[0].RetryAfterS != 120 || got[1].RetryAfterS != 86400 || got[2].RetryAfterS != 0 {
+		t.Fatalf("List = %+v, %v; want 120, 86400 and none", got, err)
+	}
+	var nulls int
+	if err := f.db.QueryRow(`SELECT count(*) FROM webhook_attempts WHERE job_id = $1 AND retry_after_s IS NULL`, j.ID).Scan(&nulls); err != nil || nulls != 1 {
+		t.Errorf("attempts with no Retry-After stored as NULL: %d (%v), want 1", nulls, err)
+	}
+	for _, bad := range []int{86401, -1} {
+		if _, err := f.db.Exec(`INSERT INTO webhook_attempts (job_id, attempt, started_at, duration_ms, outcome, retry_after_s) VALUES ($1, 9, now(), 0, 'retry', $2)`, j.ID, bad); err == nil {
+			t.Errorf("retry_after_s %d was accepted", bad)
+		}
+	}
+}

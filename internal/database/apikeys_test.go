@@ -468,7 +468,17 @@ func TestMigration14KeepsExistingJobs(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	applied, err := Migrate(ctx, db)
+	// Migration 14 alone, on top of 13: later migrations aren't this test's.
+	upTo14 := fstest.MapFS{}
+	for name, f := range upTo13 {
+		upTo14[name] = f
+	}
+	body, err := fs.ReadFile(migrationFiles, "migrations/0014_api_keys.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	upTo14["migrations/0014_api_keys.sql"] = &fstest.MapFile{Data: body}
+	applied, err := migrate(ctx, db, upTo14)
 	if err != nil || len(applied) != 1 || applied[0] != 14 {
 		t.Fatalf("Migrate = %v, %v; want [14]", applied, err)
 	}

@@ -157,8 +157,9 @@ type memStore struct {
 	renewErr error // when set, Renew fails like an unreachable database
 	calls    *callLog
 	titles   map[string]string
-	errors   map[string]string // last error per job, from Retry and Bury
-	tokens   map[string]string // the job's current lease token
+	types    map[string]job.Type // the job's type; "" (demo) unless set
+	errors   map[string]string   // last error per job, from Retry and Bury
+	tokens   map[string]string   // the job's current lease token
 	claims   int
 	renewals int
 	refused  []string // writes refused for a stale token
@@ -183,7 +184,7 @@ func (s *memStore) Claim(_ context.Context, id string, leaseFor time.Duration) (
 		s.claims++
 		token := fmt.Sprintf("lease-%d", s.claims)
 		s.tokens[id] = token
-		return database.Claimed{Attempt: s.attempts[id], MaxAttempts: s.max, Title: s.titles[id],
+		return database.Claimed{Attempt: s.attempts[id], MaxAttempts: s.max, Title: s.titles[id], Type: s.types[id],
 			LeaseToken: token, LeaseExpires: time.Now().Add(leaseFor)}, true, nil
 	}
 	return database.Claimed{}, false, nil

@@ -38,6 +38,10 @@ const (
 // DefaultMaxAttempts is how many times a job runs before it is dead.
 const DefaultMaxAttempts = 3
 
+// DefaultWebhookMaxAttempts is the default for webhook jobs: the whole
+// retry schedule (internal/webhook), at least 27 h 35 min (Task 91).
+const DefaultWebhookMaxAttempts = 8
+
 // MaxMaxAttempts matches the CHECK on jobs.max_attempts: a client may ask
 // for 1 to 10 attempts.
 const MaxMaxAttempts = 10
@@ -277,6 +281,11 @@ type Attempt struct {
 	StatusCode int       `json:"status_code,omitempty"` // 0: no response
 	Outcome    string    `json:"outcome"`               // delivered, retry or permanent
 	Error      string    `json:"error,omitempty"`
+	// RetryAfterS is the wait the receiver asked for with Retry-After on a
+	// 429 or 503, in seconds, after the 24-hour cap: what GoFlow accepted,
+	// not the wait it used (that is the longer of this and the schedule).
+	// 0 when there was none to honour.
+	RetryAfterS int `json:"retry_after_s,omitempty"`
 }
 
 // Attempt outcomes.

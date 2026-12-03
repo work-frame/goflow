@@ -149,7 +149,7 @@ GoFlow sends no CORS headers, so a browser page couldn't call it with a key anyw
 | `demo` (default) | Test behaviour picked by the title: `sleep:3s`, `fail`, `fail:permanent`, `flaky:2`, `hang` | none |
 | `webhook` | POSTs `body` to `url`, signed (see Receiving webhooks); needs a signing secret first | `webhook.url`: `https://` on port 443, no username or password, no `#fragment`, at most 2,048 bytes, not `localhost` or a private, loopback or reserved IP address. `webhook.body`: any JSON value, at most 64 KiB |
 
-Any job may set `max_attempts`, 1 to 10 (default 3).
+Any job may set `max_attempts`, 1 to 10. The default is 3, and 8 for webhook jobs: the whole retry schedule (below).
 
 ```json
 {"title": "order 1042 paid", "type": "webhook", "webhook": {"url": "https://example.com/hooks/goflow", "body": {"order": 1042}}, "max_attempts": 5}
@@ -172,10 +172,20 @@ This is the [Standard Webhooks](https://www.standardwebhooks.com) format, so its
 | Receiver's answer | What GoFlow does |
 |---|---|
 | `2xx` | done: `completed` |
-| `408`, `429`, `5xx`, a timeout (10 s for the whole request), a refused or reset connection | retries with backoff, up to `max_attempts` |
+| `408`, `429`, `5xx`, a timeout (10 s for the whole request), a refused or reset connection | retries on the schedule below, up to `max_attempts`, then `dead` |
 | `3xx` (never followed), other `4xx`, a private or reserved address, a bad certificate, no signing secret | `dead` at once |
 
-`GET /api/v1/jobs/{id}/attempts` lists each attempt: when it started, how long it took, the status code, the outcome and a short error. Bodies of answers are read up to 64 KiB and never stored.
+**Retry schedule** (Task 91). After a failed attempt, a webhook job waits at least:
+
+| After attempt | 1 | 2 | 3 | 4 | 5 | 6 | 7 and later |
+|---|---|---|---|---|---|---|---|
+| Wait | 5 s | 5 min | 30 min | 2 h | 5 h | 10 h | 10 h |
+
+GoFlow adds a random 0 to 20% to each wait, never less, so deliveries that failed together don't all come back in the same second. With the default 8 attempts a webhook is tried for at least 27 h 35 min before it is `dead`; with 10, at least 47 h 35 min. A `dead` job can still be retried by hand (dashboard, `goflow job retry`, `POST /api/v1/jobs/{id}/retry`). Other job types keep their short backoff (1 to 2 s, doubling up to 5 minutes). On the free hosted setup a long wait can end up to about 6 hours late: see [DEPLOYMENT.md](DEPLOYMENT.md#limits-of-the-free-setup).
+
+**`Retry-After`.** On a `429` or `503`, a receiver can ask for a longer wait with `Retry-After`, as a whole number of seconds or an HTTP date. GoFlow waits the longer of that and its own schedule, and never more than 24 hours for the header's sake: a receiver can slow GoFlow down, never speed it up. `0`, a date that has passed, or the header on any other status asks for no wait and is ignored; anything else (`-5`, `1.5`, `soon`, two headers) is malformed and ignored. The accepted value, after the 24-hour cap, is shown with the attempt as `retry_after_s` (and in the dashboard as `Retry-After: 120s`, or `24h` when capped).
+
+`GET /api/v1/jobs/{id}/attempts` lists each attempt: when it started, how long it took, the status code, the outcome, a short error, and `retry_after_s` when the receiver asked for a wait. Bodies of answers are read up to 64 KiB and never stored.
 
 [`cmd/receiver`](cmd/receiver/main.go) is a working receiver to read or copy: it checks the signature, then the timestamp (5 minutes either way), then whether it already processed that `webhook-id`, in that order. It keeps processed IDs in memory, which is fine for a demonstration and not for real work.
 

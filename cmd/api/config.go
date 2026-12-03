@@ -75,6 +75,11 @@ type config struct {
 	// means egress.NewClient(). Tests set egress.NewTestClient, which can
 	// reach their local receiver.
 	WebhookClient *http.Client
+	// WebhookRetryWait, when not zero, replaces the webhook retry schedule
+	// (webhook.Backoff) with this one wait. Not read from the environment:
+	// zero everywhere but in tests, which can't wait 5 seconds between
+	// attempts.
+	WebhookRetryWait time.Duration
 }
 
 // loadConfig reads the API settings through getenv (os.Getenv in production,
