@@ -1119,6 +1119,19 @@ Each case was reproduced on a real machine (Arch Linux, Go 1.27, PostgreSQL 17) 
   (Sandbox run.) The `422` and `429` cases still pass: they have their own messages, so only the catch-all leaks.
 - **Why:** the visitor is not the API's client; the backend is. GoFlow's errors are written for the account owner: a `403` names the key's missing scope, a `400` quotes which field of the job was wrong, and future versions may say more. Shown on a public page, they tell anyone which service runs behind the form, that a key is used and what it may do. The visitor can't act on any of it, so the right message is the same every time, and the detail belongs in the operator's log (status only here: GoFlow's text could quote the submitted data back).
 
+## 77. The restore drill doesn't count every table
+
+- **Safeguard:** `scripts/restore-drill.sh`, `scripts/recover.sh` and `scripts/count-rows.sh` count the rows of every table the migrations create (Task 90). `TestRowCountsCoverEveryTable` reads `internal/database/migrations/*.sql` for each `CREATE TABLE`, adds `schema_migrations`, and checks all three scripts' lists.
+- **Removed:** the break-it puts the drill's list back to what it was before Task 90, without `api_keys`.
+- **Caught by:** `TestRowCountsCoverEveryTable`.
+- **Observed:**
+  ```text
+  --- FAIL: TestRowCountsCoverEveryTable (0.00s)
+      rowcounts_test.go:58: scripts/restore-drill.sh doesn't count the rows of api_keys
+  ```
+  (Sandbox run.) With `count-rows.sh` as it was before Task 90, the same test also fails with `scripts/count-rows.sh doesn't count the rows of job_outbox`: production's counts never included the outbox, so a drill couldn't compare it either.
+- **Why:** this is how the gap really happened. Migration 14 added `api_keys` in Task 86, and nothing tied the drill's list of tables to the migrations, so the December drill restored the table, checked its foreign key and indexes, and printed no count for it. Nobody would have noticed a backup with every key missing. The structure check compares the dump with the restored database; only the row counts compare the restore with production, so a table missing from them is a table no drill checks. A new migration now fails this test until the scripts count its table.
+
 ## Experiment: the naive dual write loses a job
 
 Not a removed safeguard but the design of Task 22, run live on 2 November 2026 to see the failure Task 23 fixes. `POST /api/v1/jobs` saved the job in PostgreSQL, then pushed its ID to Redis, with nothing tying the two together.

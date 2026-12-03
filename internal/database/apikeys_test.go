@@ -61,7 +61,19 @@ func TestAPIKeyStoreCreateAndLookup(t *testing.T) {
 		t.Error("the api_keys row holds the secret")
 	}
 
-	if _, _, _, err := s.Lookup(ctx, auth.HashToken("gfk_"+secret[4:46]+"A")); !errors.Is(err, auth.ErrKeyNotFound) {
+	// A key one character away from the real one. The last character of a
+	// key is one of only 16 (the final 4 bits of 32 bytes in base64url), so
+	// replacing it with a fixed "A" gave back the real key in 1 run in 16:
+	// the test failed at random (found 3 December 2026). Pick a different one.
+	other := "A"
+	if secret[len(secret)-1] == 'A' {
+		other = "E"
+	}
+	unknown := secret[:len(secret)-1] + other
+	if unknown == secret {
+		t.Fatal("the unknown key is the real key")
+	}
+	if _, _, _, err := s.Lookup(ctx, auth.HashToken(unknown)); !errors.Is(err, auth.ErrKeyNotFound) {
 		t.Errorf("unknown key: err %v, want ErrKeyNotFound", err)
 	}
 }

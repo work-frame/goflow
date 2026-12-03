@@ -136,7 +136,7 @@ if [ "$want_fk" != "$got_fk" ] || [ "$want_idx" != "$got_idx" ] || [ "$want_chk"
 fi
 
 echo "==> restored into $db in ${took}s; rows per table:"
-for t in users sessions jobs job_outbox webhook_secrets webhook_attempts schema_migrations; do
+for t in users sessions jobs job_outbox webhook_secrets webhook_attempts api_keys schema_migrations; do
   printf '  %-18s %s\n' "$t" "$(psql_ "$db" "SELECT count(*) FROM $t" 2>/dev/null || echo missing)"
 done
 printf '  %-18s %s\n' "newest job" "$(psql_ "$db" "SELECT coalesce(to_char(max(created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'), '-') FROM jobs" 2>/dev/null || echo missing)"
