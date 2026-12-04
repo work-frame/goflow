@@ -1,0 +1,12 @@
+# The capacity test's shapes (Task 93): only scripts/capacity.sh uses this
+# file, on top of compose.yaml, and it puts the stack back without it when
+# it ends. It gives the API container the CPU and memory of one Render
+# instance, so the API's own workers run on what Render would give them.
+# Docker's limits approximate Render's; Render doesn't say how it enforces
+# its own. Never used by the hosted setup (render.yaml) or by CI.
+services:
+  api:
+    cpus: ${GOFLOW_CAP_CPUS:?set by scripts/capacity.sh}
+    mem_limit: ${GOFLOW_CAP_MEM:?set by scripts/capacity.sh}
+    # No swap beyond the memory limit: 512 MB means 512 MB, as on Render.
+    memswap_limit: ${GOFLOW_CAP_MEM:?set by scripts/capacity.sh}

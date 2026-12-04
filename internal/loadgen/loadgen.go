@@ -46,6 +46,16 @@ type Config struct {
 	// (default 50), so the checking doesn't become the load.
 	PollEvery time.Duration
 	PollBatch int
+
+	// Rate, when above 0, switches to a paced run (Task 93): jobs are
+	// created at Rate per second, at evenly spaced start times, for Warmup
+	// and then Measure; Jobs is then ignored. Only jobs scheduled inside
+	// the Measure window form the cohort the Window report describes. When
+	// the window ends, creating stops and the run waits (up to Wait) for
+	// every job to finish, so jobs created near the end of the window are
+	// judged on their time to completion, not on where the window ended.
+	Rate            float64
+	Warmup, Measure time.Duration
 }
 
 // Report is what a run measured.
@@ -74,6 +84,59 @@ type Report struct {
 	// authoritative. A job noticed by a poll has its time rounded up to
 	// that poll.
 	SeenByEvent, SeenByPoll int
+
+	// Window is set by a paced run (Config.Rate): the measurement cohort.
+	Window *Window
+}
+
+// Window describes the cohort of a paced run: the jobs whose scheduled
+// create time fell inside the measurement window. Warm-up jobs are never
+// in it.
+type Window struct {
+	Offered   float64       // Config.Rate
+	Measure   time.Duration // the window's length
+	Scheduled int           // jobs scheduled inside the window
+	Created   int           // of those, created (the rest failed to create)
+	Completed int           // of the created, completed within the drain
+	Dead      []string      // of the created, ended dead
+	// Unfinished were still open when the drain limit (Config.Wait) ran
+	// out: they count as incomplete.
+	Unfinished []string
+	// CompletionRatio is Completed / Scheduled: a job that failed to
+	// create, died or didn't finish counts against it.
+	CompletionRatio float64
+	// P50, P95 and P99: create request to completion, completed cohort
+	// jobs only.
+	P50, P95, P99 time.Duration
+	// Throughput is Completed divided by the time from the window's start
+	// to the cohort's last completion: how fast the cohort was actually
+	// worked off. Reported beside the ratio, not part of the knee.
+	Throughput float64
+	// CreateLagP95 and LateCreates say whether the load generator kept to
+	// its schedule: a create that starts more than LateAfter after its
+	// time (a slow API holding every connection) is late. RateHeld is
+	// false when more than 1% were late, and the run then says nothing
+	// reliable about the offered rate.
+	CreateLagP95 time.Duration
+	LateCreates  int
+	RateHeld     bool
+}
+
+// LateAfter is how far behind its scheduled time a create may start
+// before it counts as late.
+const LateAfter = 250 * time.Millisecond
+
+// Knee thresholds (Task 93): a rate is past the knee when fewer than 95%
+// of its cohort completed, or the cohort's p95 time to completion is over
+// 2 seconds.
+const (
+	KneeMinRatio = 0.95
+	KneeMaxP95   = 2 * time.Second
+)
+
+// PastKnee reports whether a cohort's numbers cross either threshold.
+func PastKnee(ratio float64, p95 time.Duration) bool {
+	return ratio < KneeMinRatio || p95 > KneeMaxP95
 }
 
 // CheckLocal refuses any API that isn't on this machine: the host must be
@@ -96,8 +159,9 @@ func CheckLocal(api string) error {
 
 // tracked is one created job.
 type tracked struct {
-	sent time.Time // when its create request went out
-	done bool
+	sent   time.Time // when its create request went out
+	done   bool
+	cohort bool // scheduled inside a paced run's measurement window
 }
 
 // run holds a run's shared state.
@@ -108,7 +172,12 @@ type run struct {
 	report  Report
 	last    time.Time // the latest completion seen
 	latency []time.Duration
-	allDone chan struct{} // closed when every created job has finished
+	// The paced run's cohort: latencies, the last completion, dead jobs.
+	cohortLatency []time.Duration
+	cohortLast    time.Time
+	cohortDone    int
+	cohortDead    []string
+	allDone       chan struct{} // closed when every created job has finished
 	// resync gets a value whenever the events stream was lost or told us
 	// it missed messages: then every open job is checked at once instead
 	// of waiting for the next poll round.
@@ -161,8 +230,18 @@ func (r *run) finishLocked(id string, status job.Status, seen time.Time, byEvent
 		if seen.After(r.last) {
 			r.last = seen
 		}
+		if t.cohort {
+			r.cohortDone++
+			r.cohortLatency = append(r.cohortLatency, seen.Sub(t.sent))
+			if seen.After(r.cohortLast) {
+				r.cohortLast = seen
+			}
+		}
 	} else {
 		r.report.Dead = append(r.report.Dead, id)
+		if t.cohort {
+			r.cohortDead = append(r.cohortDead, id)
+		}
 	}
 	r.checkAllDone()
 }
@@ -219,6 +298,17 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	if err := CheckLocal(cfg.API); err != nil {
 		return Report{}, err
 	}
+	paced := cfg.Rate > 0
+	if paced {
+		if cfg.Measure <= 0 || cfg.Warmup < 0 || cfg.Rate > 10000 {
+			return Report{}, errors.New("loadgen: a paced run needs Measure > 0, Warmup >= 0 and a Rate up to 10000")
+		}
+		cfg.Jobs = int(cfg.Rate*(cfg.Warmup+cfg.Measure).Seconds() + 0.5)
+		// Creates are in flight on their own schedule; the cap only stops
+		// a stalled API from piling up goroutines without end. When it is
+		// reached, creates start late, and the report says so.
+		cfg.Concurrency = max(cfg.Concurrency, 500)
+	}
 	if cfg.Jobs < 1 || cfg.Concurrency < 1 {
 		return Report{}, errors.New("loadgen: Jobs and Concurrency must be at least 1")
 	}
@@ -256,9 +346,30 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 	}
 
 	start := time.Now()
+	windowStart := start.Add(cfg.Warmup)
 	sem := make(chan struct{}, cfg.Concurrency)
 	var wg sync.WaitGroup
+	var scheduled int
+	var lags []time.Duration
 	for i := range cfg.Jobs {
+		var due time.Time
+		inCohort := false
+		if paced {
+			// Job i's start time. Whether it belongs to the cohort is
+			// decided by its scheduled time, so a late create can't move
+			// a job from the warm-up into the window or out of it.
+			due = start.Add(time.Duration(float64(i) / cfg.Rate * float64(time.Second)))
+			inCohort = !due.Before(windowStart)
+			if inCohort {
+				scheduled++
+			}
+			if wait := time.Until(due); wait > 0 {
+				select {
+				case <-time.After(wait):
+				case <-ctx.Done():
+				}
+			}
+		}
 		sem <- struct{}{}
 		wg.Add(1)
 		go func() {
@@ -269,12 +380,15 @@ func Run(ctx context.Context, cfg Config) (Report, error) {
 			cancelCreate()
 			r.mu.Lock()
 			defer r.mu.Unlock()
+			if paced {
+				lags = append(lags, max(sent.Sub(due), 0))
+			}
 			if err != nil {
 				r.report.CreateErrors = append(r.report.CreateErrors, fmt.Sprintf("job %d: %v", i, err))
 				return
 			}
 			r.report.Created++
-			r.jobs[j.ID] = &tracked{sent: sent}
+			r.jobs[j.ID] = &tracked{sent: sent, cohort: inCohort}
 			if e, ok := r.early[j.ID]; ok {
 				delete(r.early, j.ID)
 				r.finishLocked(j.ID, e.status, e.seen, e.byEvent)
@@ -336,7 +450,41 @@ waiting:
 		r.report.PerSecond = float64(r.report.Completed) / r.report.Elapsed.Seconds()
 	}
 	r.report.P50, r.report.P95, r.report.P99 = percentile(r.latency, 50), percentile(r.latency, 95), percentile(r.latency, 99)
+	if paced {
+		r.report.Window = r.window(cfg, scheduled, windowStart, lags)
+	}
 	return r.report, nil
+}
+
+// window builds the cohort's report. Call with mu held.
+func (r *run) window(cfg Config, scheduled int, windowStart time.Time, lags []time.Duration) *Window {
+	w := &Window{Offered: cfg.Rate, Measure: cfg.Measure, Scheduled: scheduled, Completed: r.cohortDone,
+		Dead: slices.Clone(r.cohortDead)}
+	for id, t := range r.jobs {
+		if t.cohort {
+			w.Created++
+			if !t.done {
+				w.Unfinished = append(w.Unfinished, id)
+			}
+		}
+	}
+	slices.Sort(w.Unfinished)
+	slices.Sort(w.Dead)
+	if scheduled > 0 {
+		w.CompletionRatio = float64(w.Completed) / float64(scheduled)
+	}
+	w.P50, w.P95, w.P99 = percentile(r.cohortLatency, 50), percentile(r.cohortLatency, 95), percentile(r.cohortLatency, 99)
+	if !r.cohortLast.IsZero() && r.cohortLast.After(windowStart) {
+		w.Throughput = float64(w.Completed) / r.cohortLast.Sub(windowStart).Seconds()
+	}
+	w.CreateLagP95 = percentile(lags, 95)
+	for _, l := range lags {
+		if l > LateAfter {
+			w.LateCreates++
+		}
+	}
+	w.RateHeld = len(lags) > 0 && w.LateCreates*100 <= len(lags)
+	return w
 }
 
 // pollJobs asks the API for each job's status: the authoritative check.

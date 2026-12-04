@@ -291,6 +291,30 @@ All 12,000 jobs completed, none dead, none seen only by polling.
 
 Two more settings: `GOFLOW_LOADTEST_CONTAINERS` picks the steps (default `1 3 6`), and `GOFLOW_LOADTEST_STATS=1` takes one `docker stats` CPU reading of every container half a second into each run. One reading is a clue, not a measurement; give the runs enough jobs to last a few seconds. The report's `creates:` line says how fast the API accepted the jobs: if that is close to the completion rate, creating is the limit, not the workers.
 
+### Capacity test
+
+`scripts/capacity.sh` (Task 93) answers a narrower question than the load test: how many jobs per second one Render-sized API instance gets done. It gives the API container the CPU and memory of a Render instance (`compose.capacity.yaml`), runs every job on the API's own workers, with no worker containers, and offers jobs at steady rates.
+
+```bash
+docker compose up -d --wait
+GOFLOW_API_URL=http://localhost:8080 ./bin/goflow login   # the LOCAL development account, not the hosted one
+./scripts/capacity.sh                                     # 30 to 60 minutes
+GOFLOW_CAPACITY_RATES="5 20" GOFLOW_CAPACITY_RUNS=1 ./scripts/capacity.sh   # a quick look
+```
+
+- **Shapes:** Render Free (0.1 CPU, 512 MB, 2 workers), Starter (0.5 CPU, 512 MB, 2 workers), and Starter with 4 workers. Before measuring a shape, the script checks that `docker inspect` and the container's cgroup (`cpu.max`, `memory.max`) show exactly that shape, and stops if not. It needs cgroup v2 (`/sys/fs/cgroup/cgroup.controllers`).
+- **Rates:** 5, 10, 20, 50 and 100 `sleep:0s` jobs a second, 3 runs each. Each run is `loadgen -rate`: 10 s of warm-up (not counted), a 30 s measurement window, then creating stops and the window's jobs, the cohort, are followed until done, for up to 2 minutes. A job that arrives in the window's last second is judged by its own time to completion, not cut off by the window's end.
+- **Per run:** the cohort's completion ratio (completed ÷ scheduled; unfinished and dead jobs listed and counted against it), p50/p95/p99 create to completion, the rate the cohort was worked off at, whether loadgen kept its schedule, and from the cgroup: CPU used as a share of the limit, the share of periods the limit throttled, memory now and at its peak since the shape started.
+- **The knee:** the first rate whose median cohort completion is under 0.95 or whose median p95 is over 2 s. Higher rates of that shape are skipped, and each skip is written down. With the drain, a saturated API usually still completes its whole cohort, just late: the knee then shows as p95.
+- **Between runs** it waits until the queue's three lists are empty (`/metrics`). When it ends, however it ends, the stack goes back to `compose.yaml` as it is.
+- **Results:** `~/goflow-capacity/<UTC time>/`, outside the repository: `summary.txt` (the commit, image, Docker and kernel versions, machine, settings, and the medians), `runs.tsv`, `cgroup.tsv`, `table.tsv` and every run's report.
+
+These are measurements of local PostgreSQL and Valkey with Docker's CPU limits on one container, not a prediction of Render with Neon: Neon is across a network, and Render doesn't publish how it enforces its CPU. The API-key limits (60 creates a minute per key, 120 per account) are policy, not capacity, and don't apply here: loadgen uses a session.
+
+The first run's results, on 4 December 2026, are in [DEPLOYMENT.md](DEPLOYMENT.md#capacity-of-one-instance-task-93): Free's knee is between 20 and 50 jobs a second; Starter had none up to 100.
+
+**Webhook delivery** is measured on its own, because the capacity test's API can't deliver to this machine (the egress client refuses private addresses, and that isn't loosened for a test): `go test ./internal/webhook -run '^$' -bench Deliver -cpu 1,2,4`. It signs and sends over TLS to a local receiver that answers at once, through the test-only client.
+
 ### Benchmarks
 
 `scripts/bench.sh` runs the benchmarks 10 times each and summarises them with [benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat), which reports each mean with its spread and only calls a difference real when it's bigger than the noise. They're not in `check.sh` (minutes, and machine-dependent), but `check.sh` compiles them.

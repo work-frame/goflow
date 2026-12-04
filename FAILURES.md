@@ -1148,6 +1148,21 @@ Each case was reproduced on a real machine (Arch Linux, Go 1.27, PostgreSQL 17) 
   (Sandbox run.)
 - **Why:** "honour Retry-After" sounds like "do what the receiver says", and in the common case it is the same: a receiver asking for 120 s on attempt 1 gets 120 s either way. The difference shows only when a receiver asks for less than the schedule, which is exactly when it is struggling: an overloaded server answering `Retry-After: 1` to everything would be called every second instead of every 30 minutes, by every job aimed at it. The header is the receiver's request for more time, so it can only add.
 
+## 79. The capacity test counts its warm-up
+
+- **Safeguard:** a paced loadgen run (Task 93) puts a job in the measured cohort only if its scheduled create time falls inside the measurement window: `inCohort = !due.Before(windowStart)`. Warm-up jobs run, but never reach the numbers.
+- **Removed:** the break-it makes every job part of the cohort: `inCohort = true`.
+- **Caught by:** `TestPacedRunKeepsItsSchedule` and `TestWarmupJobsAreNotInTheCohort`.
+- **Observed:**
+  ```text
+  --- FAIL: TestPacedRunKeepsItsSchedule (0.58s)
+      paced_test.go:80: 30 creates, 30 in the window; want 30 and 20
+  --- FAIL: TestWarmupJobsAreNotInTheCohort (1.08s)
+      paced_test.go:104: cohort 30 scheduled, 20 completed, ratio 0.667, 10 unfinished; want 20, 20, 1 and 0: warm-up jobs counted
+  ```
+  (Sandbox run.)
+- **Why:** the warm-up exists because the first seconds of a run aren't the steady state: connections are opened, the pool fills, the queue starts empty. Counted, they move the result in whichever direction the start-up happens to go, and differently from run to run, which is exactly the noise the median of three runs is meant to see through. The test's warm-up jobs never finish on purpose, so counting them shows at once. Membership is decided by the scheduled time, not the time the create was sent, so a slow API can't push a job across the line either.
+
 ## Experiment: the naive dual write loses a job
 
 Not a removed safeguard but the design of Task 22, run live on 2 November 2026 to see the failure Task 23 fixes. `POST /api/v1/jobs` saved the job in PostgreSQL, then pushed its ID to Redis, with nothing tying the two together.

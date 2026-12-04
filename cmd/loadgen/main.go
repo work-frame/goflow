@@ -3,6 +3,7 @@
 //
 //	./bin/goflow login                       # once: loadgen uses the saved login
 //	./bin/loadgen -jobs 500 -workers 6        # see scripts/loadtest.sh
+//	./bin/loadgen -rate 20 -warmup 10s -measure 30s   # paced: see scripts/capacity.sh
 //
 // It exits 1 when a job failed to be created, ended dead or didn't finish
 // in time, so a script can't mistake a partial run for a result.
@@ -15,6 +16,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -38,6 +40,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	workers := fs.Int("workers", 0, "workers running the jobs, as counted by scripts/loadtest.sh (printed in the report)")
 	label := fs.String("label", "", "a name for this run in the report")
 	keep := fs.Bool("keep", false, "keep the created jobs instead of deleting them after the report")
+	rate := fs.Float64("rate", 0, "create this many jobs per second, evenly spaced (a paced run; -jobs is then ignored)")
+	warmup := fs.Duration("warmup", 10*time.Second, "paced run: create at the rate for this long before measuring; these jobs aren't counted")
+	measure := fs.Duration("measure", 30*time.Second, "paced run: the measurement window; its jobs are the cohort, followed until done or -wait runs out")
+	tsv := fs.String("tsv", "", "paced run: also append one tab-separated result line to this file")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -64,12 +70,19 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	rep, err := loadgen.Run(ctx, loadgen.Config{API: *api, Token: token, Jobs: *jobs, Concurrency: *concurrency, Wait: *wait})
+	rep, err := loadgen.Run(ctx, loadgen.Config{API: *api, Token: token, Jobs: *jobs, Concurrency: *concurrency, Wait: *wait,
+		Rate: *rate, Warmup: *warmup, Measure: *measure})
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
 	printReport(stdout, *label, *workers, rep)
+	if rep.Window != nil && *tsv != "" {
+		if err := appendTSV(*tsv, *label, *workers, rep.Window); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 2
+		}
+	}
 	if !*keep {
 		// After the report, so deleting doesn't count as load.
 		deleted := deleteJobs(context.Background(), client.New(*api, token), rep.JobIDs)
@@ -96,6 +109,26 @@ func printReport(w io.Writer, label string, workers int, r loadgen.Report) {
 		r.PerSecond, r.Completed, r.Elapsed.Round(time.Millisecond))
 	fmt.Fprintf(w, "create→done:  p50 %v  p95 %v  p99 %v\n", r.P50.Round(time.Millisecond), r.P95.Round(time.Millisecond), r.P99.Round(time.Millisecond))
 	fmt.Fprintf(w, "seen by:      %d events, %d polls\n", r.SeenByEvent, r.SeenByPoll)
+	if win := r.Window; win != nil {
+		fmt.Fprintf(w, "offered:      %.1f jobs/s; cohort = the %d jobs scheduled in the %v window, followed until done\n", win.Offered, win.Scheduled, win.Measure)
+		fmt.Fprintf(w, "cohort:       %d created, %d completed, %d dead, %d unfinished when the wait ran out\n",
+			win.Created, win.Completed, len(win.Dead), len(win.Unfinished))
+		fmt.Fprintf(w, "completion:   %.3f of the cohort completed; %.1f jobs/s worked off (window start to its last completion)\n", win.CompletionRatio, win.Throughput)
+		fmt.Fprintf(w, "cohort time:  p50 %v  p95 %v  p99 %v\n", win.P50.Round(time.Millisecond), win.P95.Round(time.Millisecond), win.P99.Round(time.Millisecond))
+		held := "held"
+		if !win.RateHeld {
+			held = "NOT held: the numbers say nothing reliable about this rate"
+		}
+		fmt.Fprintf(w, "schedule:     %s (p95 create lag %v, %d creates more than %v late)\n", held, win.CreateLagP95.Round(time.Millisecond), win.LateCreates, loadgen.LateAfter)
+		verdict := "below the knee"
+		if loadgen.PastKnee(win.CompletionRatio, win.P95) {
+			verdict = "PAST THE KNEE (completion under 0.95 or p95 over 2s)"
+		}
+		fmt.Fprintf(w, "knee:         %s\n", verdict)
+		for _, id := range win.Unfinished {
+			fmt.Fprintf(w, "incomplete:   %s\n", id)
+		}
+	}
 	for _, e := range r.CreateErrors {
 		fmt.Fprintf(w, "create error: %s\n", e)
 	}
@@ -127,6 +160,28 @@ func deleteJobs(ctx context.Context, c *client.Client, ids []string) int {
 	}
 	wg.Wait()
 	return int(deleted.Load())
+}
+
+// TSVHeader names appendTSV's columns.
+const TSVHeader = "label\tworkers\toffered\tscheduled\tcreated\tcompleted\tdead\tunfinished\tratio\tp50_ms\tp95_ms\tp99_ms\tthroughput\tlag_p95_ms\tlate\trate_held\tpast_knee"
+
+// appendTSV adds one line per paced run, for scripts/capacity.sh to take
+// medians from. The file gets the header first if it is new or empty.
+func appendTSV(path, label string, workers int, w *loadgen.Window) error {
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if st, err := f.Stat(); err == nil && st.Size() == 0 {
+		fmt.Fprintln(f, TSVHeader)
+	}
+	ms := func(d time.Duration) int64 { return d.Milliseconds() }
+	_, err = fmt.Fprintf(f, "%s\t%d\t%g\t%d\t%d\t%d\t%d\t%d\t%.4f\t%d\t%d\t%d\t%.2f\t%d\t%d\t%t\t%t\n",
+		strings.ReplaceAll(label, "\t", " "), workers, w.Offered, w.Scheduled, w.Created, w.Completed, len(w.Dead), len(w.Unfinished),
+		w.CompletionRatio, ms(w.P50), ms(w.P95), ms(w.P99), w.Throughput, ms(w.CreateLagP95), w.LateCreates, w.RateHeld,
+		loadgen.PastKnee(w.CompletionRatio, w.P95))
+	return err
 }
 
 func envOr(key, fallback string) string {
