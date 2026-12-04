@@ -311,6 +311,8 @@ GOFLOW_CAPACITY_RATES="5 20" GOFLOW_CAPACITY_RUNS=1 ./scripts/capacity.sh   # a 
 
 These are measurements of local PostgreSQL and Valkey with Docker's CPU limits on one container, not a prediction of Render with Neon: Neon is across a network, and Render doesn't publish how it enforces its CPU. The API-key limits (60 creates a minute per key, 120 per account) are policy, not capacity, and don't apply here: loadgen uses a session.
 
+The first run's results, on 4 December 2026, are in [DEPLOYMENT.md](DEPLOYMENT.md#capacity-of-one-instance-task-93): Free's knee is between 20 and 50 jobs a second; Starter had none up to 100.
+
 **Webhook delivery** is measured on its own, because the capacity test's API can't deliver to this machine (the egress client refuses private addresses, and that isn't loosened for a test): `go test ./internal/webhook -run '^$' -bench Deliver -cpu 1,2,4`. It signs and sends over TLS to a local receiver that answers at once, through the test-only client.
 
 ### Benchmarks

@@ -738,6 +738,59 @@ Run before it: one attempt stopped at the first prompt, before anything was sent
 
 The owner reset (`goflow-admin reset-password`) now also revokes the account's active keys and says how many: `...; N sessions ended, M API keys revoked`.
 
+## Capacity of one instance (Task 93)
+
+How many jobs a second one Render-sized API instance gets done, measured with `scripts/capacity.sh` ([DEVELOPMENT.md](DEVELOPMENT.md#capacity-test), Capacity test) on the development laptop. **These are local PostgreSQL and Valkey with Docker's CPU limits on the API container, not a prediction of Render with Neon.** On Render every database call crosses a network to Neon, and Render doesn't publish how it enforces its CPU limits.
+
+**The run.** 4 December 2026, 16:49:26 to 17:23:44 UTC (34 minutes). Task 93's branch commit `d6d2a9a`, image `sha256:aae5ed197106`, Docker 29.7.2, kernel 6.12.108-1-MANJARO, Intel i5-8265U (8 threads), a desktop session with a browser open. `sleep:0s` jobs on the API's own workers, no worker containers; 10 s warm-up, a 30 s window, a drain of up to 2 minutes; 3 runs per rate, medians shown. Before each shape the script confirmed it in Docker and in the container's cgroup: `cpu.max` `10000 100000` (0.1 CPU) or `50000 100000` (0.5 CPU), `memory.max` `536870912` (512 MB), no swap. Every run kept its schedule (`rate_held` true in all 42). The raw files stayed on the laptop, in `~/goflow-capacity/20261204T164752Z/`.
+
+**Columns.** Completion: the cohort's completed ÷ scheduled, after the drain. p95: create to completion. Worked off: jobs a second from the window's start to the cohort's last completion. CPU: the share of the CPU limit used. Throttled: the share of 100 ms periods in which the limit stopped the container. Memory: the API container's peak.
+
+### Render Free: 0.1 CPU, 512 MB, 2 workers
+
+| Offered | Completion | p95 | Worked off | CPU | Throttled | Memory | Verdict |
+|---|---|---|---|---|---|---|---|
+| 5/s | 1.0000 | 17 ms | 5.03/s | 40.2% | 7.2% | 14.3 MB | below the knee |
+| 10/s | 1.0000 | 17 ms | 10.03/s | 76.4% | 17.0% | 15.1 MB | below the knee |
+| 20/s | 1.0000 | 1355 ms | 19.87/s | 95.9% | 89.5% | 16.3 MB | below the knee |
+| 50/s | 1.0000 | 71934 ms | 14.57/s | 99.2% | 100.0% | 19.6 MB | **past the knee** (p95 over 2 s) |
+| 100/s | | | | | | | **not run:** past the knee at 50/s |
+
+At 50/s one of the three runs completed 0.999 of its cohort: a job or two of about 1500 hadn't completed when its drain ended. The other two completed all of theirs.
+
+### Render Starter: 0.5 CPU, 512 MB, 2 workers
+
+| Offered | Completion | p95 | Worked off | CPU | Throttled | Memory | Verdict |
+|---|---|---|---|---|---|---|---|
+| 5/s | 1.0000 | 16 ms | 5.03/s | 7.7% | 0.3% | 14.5 MB | below the knee |
+| 10/s | 1.0000 | 18 ms | 10.03/s | 16.3% | 0.7% | 14.8 MB | below the knee |
+| 20/s | 1.0000 | 16 ms | 20.02/s | 27.3% | 2.7% | 15.8 MB | below the knee |
+| 50/s | 1.0000 | 15 ms | 50.01/s | 67.6% | 7.4% | 16.1 MB | below the knee |
+| 100/s | 1.0000 | 147 ms | 99.95/s | 96.0% | 86.1% | 16.5 MB | below the knee |
+
+### Render Starter: 0.5 CPU, 512 MB, 4 workers
+
+| Offered | Completion | p95 | Worked off | CPU | Throttled | Memory | Verdict |
+|---|---|---|---|---|---|---|---|
+| 5/s | 1.0000 | 16 ms | 5.03/s | 7.3% | 0.3% | 12.4 MB | below the knee |
+| 10/s | 1.0000 | 16 ms | 10.03/s | 14.1% | 1.0% | 12.9 MB | below the knee |
+| 20/s | 1.0000 | 17 ms | 20.02/s | 30.3% | 2.4% | 13.7 MB | below the knee |
+| 50/s | 1.0000 | 15 ms | 50.00/s | 67.2% | 6.1% | 13.7 MB | below the knee |
+| 100/s | 1.0000 | 74 ms | 99.93/s | 97.4% | 90.9% | 16.2 MB | below the knee |
+
+**What the run shows:**
+
+- **Free's knee is between 20 and 50 jobs a second**, and p95 found it, not completion: with the drain, the saturated instance still finished its jobs, up to 72 s late. 20/s held, only just: p95 1.4 s, CPU at 96% of the limit, throttled in about 9 periods of 10. 10/s is the highest rate with p95 in milliseconds. No rate between 20 and 50 was tried.
+- **Offered too much, Free gets less done.** At 50/s it worked off 14.2 to 17.7 jobs a second (median 14.6), fewer than the 19.9 it managed at 20/s. Accepting 50 creates a second takes the same 0.1 CPU the workers need.
+- **Starter has no knee up to 100/s**, the highest rate tested, with 2 or with 4 workers. At 100/s it is close to its limit: CPU at 96 to 97% of it, throttled in 86 to 91% of periods, p95 up from 15 ms at 50/s to 74 to 147 ms. Where Starter's knee is wasn't measured.
+- **4 workers instead of 2 changed only p95 at 100/s** (74 ms against 147 ms), at the same CPU. That is one set of 3 runs each, not enough to call it a real difference.
+- **Memory isn't the limit.** The API's peak was 12 to 20 MB of the 512 MB at every rate.
+- **CPU is.** At 5/s both plans used about 0.04 CPU (40.2% of 0.1, 7.7% of 0.5). Free was throttled in 7% of periods even then: the work comes in bursts, and a 0.1-CPU limit catches them.
+
+**The API-key limits are policy, not capacity.** A key may create 60 jobs a minute and an account 120: 1 and 2 jobs a second. They didn't apply here, since loadgen uses a session. On the hosted API one account's keys can't reach even 10 jobs a second by themselves; the knee is about everything the instance does at once.
+
+**Webhook delivery** has its own benchmark ([DEVELOPMENT.md](DEVELOPMENT.md#capacity-test)). It wasn't run on the laptop in this run, so no number is recorded for it here.
+
 ## Rolling back
 
 Render keeps previous deploys. In the dashboard: `goflow-api` → **Deploys** → pick the last good one → **Rollback**. A rollback doesn't undo migrations, so a migration must keep working with the code before it (add columns before using them, drop them a release later).
