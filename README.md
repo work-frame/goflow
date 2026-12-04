@@ -418,6 +418,7 @@ scripts/               development scripts, and the SQL compose's PostgreSQL run
 Dockerfile             the container image: build stage, then distroless static
 .dockerignore          what the image build may see (an allowlist)
 compose.yaml           the development stack: PostgreSQL, Valkey, the API, three workers
+compose.capacity.yaml  CPU and memory limits for the capacity test only (scripts/capacity.sh)
 monitoring/            Prometheus and Grafana settings and the GoFlow dashboard (compose profile monitoring)
 render.yaml            Render deployment (see DEPLOYMENT.md)
 ```
